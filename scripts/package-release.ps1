@@ -20,7 +20,7 @@ function Invoke-Maven
 
 if (-not $SkipBuild)
 {
-    Invoke-Maven @('clean', '-DskipTests', '-Prelease', 'package')
+    Invoke-Maven @('clean', '-Prelease', 'package')
 }
 
 [xml]$pom = Get-Content -LiteralPath (Join-Path $repositoryRoot 'pom.xml') -Raw
@@ -45,6 +45,17 @@ $appJar = @(Get-ChildItem -LiteralPath $appDirectory -Filter 'BarnWatch9000*.jar
 if ($appJar.Count -ne 1)
 {
     throw "Expected exactly one BarnWatch9000 application JAR under $appDirectory; found $($appJar.Count)."
+}
+
+if ($appJar[0].Name -cne "BarnWatch9000-$version.jar")
+{
+    throw "Stale release image: expected the application JAR for $version."
+}
+$privateFiles = @(Get-ChildItem -LiteralPath $appImage -Recurse -Force |
+    Where-Object { $_.Name -match '^(data|.*\.(db|log|sqlite|db-wal|db-shm))$' })
+if ($privateFiles.Count -gt 0)
+{
+    throw 'Refusing to package an image containing local data or logs. Rebuild with clean.'
 }
 
 foreach ($releaseDocument in @('LICENSE', 'README.md', 'CHANGELOG.md'))

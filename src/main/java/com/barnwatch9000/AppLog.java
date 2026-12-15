@@ -1,5 +1,7 @@
 package com.barnwatch9000;
 
+import com.barnwatch9000.db.Database;
+
 import java.io.IOException;
 import java.io.PrintWriter;
 import java.io.StringWriter;
@@ -11,7 +13,7 @@ import java.time.format.DateTimeFormatter;
 
 public final class AppLog
 {
-    private static final Path LOG_PATH = Path.of("data", "barnwatch9000.log");
+    private static final Path LOG_PATH = Database.dataDirectory().resolve("barnwatch9000.log");
     private static final DateTimeFormatter TIMESTAMP = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
 
     private AppLog()

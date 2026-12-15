@@ -6,6 +6,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Savepoint;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -101,8 +102,12 @@ public final class CameraDeviceRepository
 
     public void saveOrdering(List<CameraDevice> orderedDevices) throws SQLException
     {
-        boolean previousAutoCommit = connection.getAutoCommit();
-        connection.setAutoCommit(false);
+        boolean ownTransaction = connection.getAutoCommit();
+        if (ownTransaction)
+        {
+            connection.setAutoCommit(false);
+        }
+        Savepoint savepoint = ownTransaction ? null : connection.setSavepoint();
         try (PreparedStatement ps = connection.prepareStatement("""
                 UPDATE camera_devices
                 SET sort_order = ?
@@ -116,17 +121,41 @@ public final class CameraDeviceRepository
                 ps.setString(2, device.id());
                 ps.addBatch();
             }
-            ps.executeBatch();
-            connection.commit();
+            for (int count : ps.executeBatch())
+            {
+                if (count == 0)
+                {
+                    throw new SQLException("Camera no longer exists. Reload the device list.");
+                }
+            }
+            if (ownTransaction)
+            {
+                connection.commit();
+            }
+            else
+            {
+                connection.releaseSavepoint(savepoint);
+            }
         }
-        catch (SQLException ex)
+        catch (SQLException | RuntimeException ex)
         {
-            connection.rollback();
+            if (ownTransaction)
+            {
+                connection.rollback();
+            }
+            else
+            {
+                connection.rollback(savepoint);
+                connection.releaseSavepoint(savepoint);
+            }
             throw ex;
         }
         finally
         {
-            connection.setAutoCommit(previousAutoCommit);
+            if (ownTransaction)
+            {
+                connection.setAutoCommit(true);
+            }
         }
     }
 }

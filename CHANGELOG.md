@@ -3,6 +3,20 @@
 This changelog focuses on user-visible BarnWatch9000 changes. The Git history contains the
 implementation-level record.
 
+## 0.3.0 (unreleased)
+
+- Reduced video memory and copying by reading only the newest complete frame into JavaFX.
+- Kept unchanged cameras connected during layout changes, tile swaps, device edits and
+  theater mode. Editing a camera preserves the current page.
+- Added stalled and disconnected stream indicators. Reconnecting clears the old picture.
+- Fixed a drag while zoomed accidentally reordering cameras after crossing a tile edge.
+- Ordered Foscam movement and stop commands, limited stale requests, and kept camera
+  passwords out of PTZ error messages.
+- Added IPv6 host formatting, camera host validation and rollback checks for camera ordering.
+- Added JavaFX, loopback HTTP/RTSP, VLC 3.0.24 playback, coverage and extracted ZIP checks.
+- Updated JavaFX to 26.0.2, SQLite JDBC to 3.53.4.0, JUnit to 6.1.3, Maven Compiler to
+  3.16.0, Surefire and Failsafe to 3.6.0, and four GitHub Actions.
+
 ## 0.2.0
 
 Version 0.2.0 is the first formally tracked BarnWatch9000 release.

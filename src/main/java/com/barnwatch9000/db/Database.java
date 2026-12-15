@@ -18,13 +18,17 @@ public final class Database
     {
     }
 
-    public static Connection open() throws SQLException
+    public static Path dataDirectory()
     {
         String configuredDirectory = System.getenv(DATA_DIR_ENV);
-        Path dataDirectory = configuredDirectory == null || configuredDirectory.isBlank()
+        return configuredDirectory == null || configuredDirectory.isBlank()
                 ? Path.of(DATA_DIR)
                 : Path.of(configuredDirectory);
-        return open(dataDirectory);
+    }
+
+    public static Connection open() throws SQLException
+    {
+        return open(dataDirectory());
     }
 
     static Connection open(Path dataDirectory) throws SQLException
@@ -36,6 +40,11 @@ public final class Database
         try (Statement stmt = connection.createStatement())
         {
             stmt.execute("PRAGMA foreign_keys = ON");
+        }
+        catch (SQLException ex)
+        {
+            connection.close();
+            throw ex;
         }
         return connection;
     }
@@ -77,7 +86,7 @@ public final class Database
         }
     }
 
-    private static void ensureDataDir(Path dataDirectory)
+    private static void ensureDataDir(Path dataDirectory) throws SQLException
     {
         try
         {
@@ -85,7 +94,7 @@ public final class Database
         }
         catch (IOException e)
         {
-            throw new IllegalStateException("Failed to create data directory", e);
+            throw new SQLException("Failed to create data directory " + dataDirectory, e);
         }
     }
 

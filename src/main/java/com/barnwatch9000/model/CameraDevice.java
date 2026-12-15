@@ -1,5 +1,6 @@
 package com.barnwatch9000.model;
 
+import java.net.Inet6Address;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -16,10 +17,38 @@ public record CameraDevice(
         boolean opticalZoomCapable,
         int sortOrder)
 {
+    public static boolean validHost(String value)
+    {
+        if (value == null || value.isBlank())
+        {
+            return false;
+        }
+        String name = value.trim();
+        if (name.indexOf(':') < 0)
+        {
+            return name.matches("[a-zA-Z0-9_-]+(?:\\.[a-zA-Z0-9_-]+)*\\.?");
+        }
+        try
+        {
+            Inet6Address.ofLiteral(name);
+            return true;
+        }
+        catch (IllegalArgumentException ex)
+        {
+            return false;
+        }
+    }
+
+    private String urlHost()
+    {
+        String value = host.trim();
+        return value.contains(":") && !value.startsWith("[") ? "[" + value + "]" : value;
+    }
+
     public String streamUrl(boolean mainStream)
     {
         String path = sanitizePath(mainStream ? mainPath : subPath);
-        return "rtsp://" + host.trim() + ":" + port + path;
+        return "rtsp://" + urlHost() + ":" + port + path;
     }
 
     public String[] vlcOptions()
@@ -45,7 +74,7 @@ public record CameraDevice(
 
     public String controlBaseUrl()
     {
-        return "http://" + host.trim() + ":" + port + "/cgi-bin/CGIProxy.fcgi";
+        return "http://" + urlHost() + ":" + port + "/cgi-bin/CGIProxy.fcgi";
     }
 
     private static String sanitizePath(String raw)

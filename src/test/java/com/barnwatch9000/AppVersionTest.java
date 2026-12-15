@@ -9,7 +9,7 @@ class AppVersionTest
     @Test
     void currentReleaseVersionIsDisplayed()
     {
-        assertEquals("0.2.0", AppVersion.CURRENT);
-        assertEquals("Barn Watch 9000 0.2.0", AppVersion.displayName());
+        assertEquals(System.getProperty("app.version"), AppVersion.CURRENT);
+        assertEquals("Barn Watch 9000 " + AppVersion.CURRENT, AppVersion.displayName());
     }
 }

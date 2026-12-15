@@ -10,6 +10,8 @@ import com.barnwatch9000.player.VlcRuntime;
 import com.barnwatch9000.player.VlcSupport;
 import com.barnwatch9000.ptz.FoscamPtzController;
 import com.barnwatch9000.ui.DeviceManagerDialog;
+import javafx.animation.KeyFrame;
+import javafx.animation.Timeline;
 import javafx.application.Application;
 import javafx.application.Platform;
 import javafx.beans.binding.Bindings;
@@ -39,7 +41,10 @@ import javafx.scene.paint.Color;
 import javafx.stage.Screen;
 import javafx.stage.Stage;
 import javafx.stage.StageStyle;
+import javafx.util.Duration;
 
+import java.io.IOException;
+import java.nio.file.Files;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.ArrayList;
@@ -53,6 +58,11 @@ public final class BarnWatch9000App extends Application
     private final ObservableList<CameraDevice> devices = FXCollections.observableArrayList();
     private final List<VlcCameraTile> activeTiles = new ArrayList<>();
 
+    private final Timeline streamMonitor = new Timeline(new KeyFrame(Duration.seconds(1), event -> {
+        long now = System.nanoTime();
+        activeTiles.forEach(tile -> tile.checkForStall(now));
+    }));
+    private long presetRequest;
     private Connection connection;
     private CameraDeviceRepository deviceRepository;
     private AppSettingsRepository settingsRepository;
@@ -62,7 +72,6 @@ public final class BarnWatch9000App extends Application
     private Stage theaterStage;
     private Scene appScene;
     private GridPane wallGrid;
-    private HBox controlsBar;
     private ComboBox<GridLayoutPreset> layoutSelect;
     private Button previousPageButton;
     private Button nextPageButton;
@@ -97,19 +106,29 @@ public final class BarnWatch9000App extends Application
     public void start(Stage stage)
     {
         Platform.setImplicitExit(false);
-        primaryStage = stage;
-
+        boolean smoke = getParameters().getRaw().equals(List.of("--smoke-test"));
+        if (smoke)
+        {
+            // Never connect to configured cameras during a packaged verification run.
+            if (System.getenv("BARNWATCH9000_DATA_DIR") == null ||
+                    System.getenv("BARNWATCH9000_DATA_DIR").isBlank() || Files.exists(Database.dataDirectory()))
+            {
+                throw new IllegalStateException("Smoke test requires a fresh BARNWATCH9000_DATA_DIR.");
+            }
+            stage.setOpacity(0);
+        }
         try
         {
-            connection = Database.open();
-            Database.initialize(connection);
-            deviceRepository = new CameraDeviceRepository(connection);
-            settingsRepository = new AppSettingsRepository(connection);
-            devices.setAll(deviceRepository.listAll());
+            initializeDatabase(Database.open());
         }
         catch (SQLException ex)
         {
+            if (smoke)
+            {
+                throw new IllegalStateException("Failed to initialize test database", ex);
+            }
             showFatal("Failed to initialize database", ex.getMessage());
+            requestApplicationExit();
             return;
         }
 
@@ -125,9 +144,47 @@ public final class BarnWatch9000App extends Application
             }
         }
 
-        GridLayoutPreset initialLayout = loadInitialLayout();
-        previousLayout = initialLayout;
-        layoutSelect = null;
+        showWall(stage);
+        if (smoke)
+        {
+            Platform.runLater(() -> finishSmokeTest(stage));
+        }
+    }
+
+    private void finishSmokeTest(Stage stage)
+    {
+        try
+        {
+            if (!stage.isShowing() || vlcRuntime == null || wallGrid.getChildren().size() != previousLayout.capacity())
+            {
+                throw new IllegalStateException("Packaged camera wall did not initialize. " + VlcSupport.status());
+            }
+            Files.writeString(Database.dataDirectory().resolve("smoke.txt"),
+                    AppVersion.CURRENT + " " + vlcRuntime.version());
+        }
+        catch (IOException ex)
+        {
+            AppLog.error("Failed to save smoke test result", ex);
+        }
+        finally
+        {
+            requestApplicationExit();
+        }
+    }
+
+    void initializeDatabase(Connection database) throws SQLException
+    {
+        connection = database;
+        Database.initialize(connection);
+        deviceRepository = new CameraDeviceRepository(connection);
+        settingsRepository = new AppSettingsRepository(connection);
+        devices.setAll(deviceRepository.listAll());
+    }
+
+    void showWall(Stage stage)
+    {
+        primaryStage = stage;
+        previousLayout = loadInitialLayout();
         appScene = createAppScene();
         stage.setTitle(AppVersion.displayName());
         stage.setScene(appScene);
@@ -145,7 +202,8 @@ public final class BarnWatch9000App extends Application
             }
         });
         stage.show();
-
+        streamMonitor.setCycleCount(Timeline.INDEFINITE);
+        streamMonitor.play();
         refreshWall();
     }
 
@@ -171,24 +229,9 @@ public final class BarnWatch9000App extends Application
         Button devicesButton = new Button("Devices");
         devicesButton.setOnAction(event -> openDeviceManager());
 
-        GridLayoutPreset selectedLayout = layoutSelect == null ? previousLayout : layoutSelect.getValue();
-        if (selectedLayout == null)
-        {
-            selectedLayout = GridLayoutPreset.QUAD;
-        }
-
         layoutSelect = new ComboBox<>();
-        layoutSelect.getItems().addAll(
-                GridLayoutPreset.SINGLE,
-                GridLayoutPreset.QUAD,
-                GridLayoutPreset.NINE,
-                GridLayoutPreset.SIX_TALL,
-                GridLayoutPreset.SIX_WIDE,
-                GridLayoutPreset.THREE_OVER_FOUR,
-                GridLayoutPreset.BIG_SIX,
-                GridLayoutPreset.BIG_SEVEN,
-                GridLayoutPreset.BIG_EIGHT);
-        layoutSelect.setValue(selectedLayout);
+        layoutSelect.getItems().addAll(GridLayoutPreset.values());
+        layoutSelect.setValue(previousLayout);
         layoutSelect.setOnAction(event -> {
             GridLayoutPreset newLayout = layoutSelect.getValue();
             if (newLayout == null)
@@ -290,7 +333,7 @@ public final class BarnWatch9000App extends Application
         statusLabel = new Label();
         statusLabel.setStyle("-fx-text-fill: #bfb8aa; -fx-font-size: 12px;");
 
-        controlsBar = new HBox(10,
+        HBox controlsBar = new HBox(10,
                 devicesButton,
                 layoutSelect,
                 previousPageButton,
@@ -384,7 +427,6 @@ public final class BarnWatch9000App extends Application
                         .findFirst()
                         .orElse(null);
             }
-            currentPage = 0;
             refreshWall();
         }
         catch (SQLException ex)
@@ -395,7 +437,15 @@ public final class BarnWatch9000App extends Application
 
     private void refreshWall()
     {
-        releaseTiles();
+        stopActivePtz();
+        stopActiveZoom();
+        presetRequest++;
+        Map<String, VlcCameraTile> reusable = new HashMap<>();
+        for (VlcCameraTile tile : activeTiles)
+        {
+            reusable.put(tile.device().id(), tile);
+        }
+        activeTiles.clear();
         wallGrid.getChildren().clear();
         wallGrid.getColumnConstraints().clear();
         wallGrid.getRowConstraints().clear();
@@ -403,7 +453,8 @@ public final class BarnWatch9000App extends Application
 
         if (focusedDevice != null)
         {
-            buildFocusedWall();
+            buildFocusedWall(reusable);
+            reusable.values().forEach(VlcCameraTile::dispose);
             return;
         }
 
@@ -437,7 +488,7 @@ public final class BarnWatch9000App extends Application
             {
                 CameraDevice device = devices.get(startIndex + slot);
                 int globalIndex = startIndex + slot;
-                VlcCameraTile tile = createGridTile(device, globalIndex);
+                VlcCameraTile tile = createGridTile(device, globalIndex, reusable);
                 wallGrid.add(tile, column, row, placement.columnSpan(), placement.rowSpan());
                 GridPane.setHgrow(tile, Priority.ALWAYS);
                 GridPane.setVgrow(tile, Priority.ALWAYS);
@@ -453,6 +504,7 @@ public final class BarnWatch9000App extends Application
             }
         }
 
+        reusable.values().forEach(VlcCameraTile::dispose);
         previousPageButton.setDisable(currentPage <= 0);
         nextPageButton.setDisable(currentPage >= totalPages - 1);
         backToGridButton.setVisible(false);
@@ -463,7 +515,7 @@ public final class BarnWatch9000App extends Application
         hidePtzControls();
     }
 
-    private void buildFocusedWall()
+    private void buildFocusedWall(Map<String, VlcCameraTile> reusable)
     {
         ColumnConstraints cc = new ColumnConstraints();
         cc.setPercentWidth(100);
@@ -475,7 +527,7 @@ public final class BarnWatch9000App extends Application
         rc.setVgrow(Priority.ALWAYS);
         wallGrid.getRowConstraints().add(rc);
 
-        VlcCameraTile tile = new VlcCameraTile(focusedDevice, true, vlcRuntime);
+        VlcCameraTile tile = tileFor(focusedDevice, true, reusable);
         configureTileInteractions(tile, 0, false, event -> {
             if (event.getClickCount() == 2)
             {
@@ -575,8 +627,9 @@ public final class BarnWatch9000App extends Application
         ptzZoomInButton.setVisible(showOpticalZoom);
         ptzZoomInButton.setManaged(showOpticalZoom);
 
+        long request = presetRequest;
         FoscamPtzController.fetchPresets(device).thenAccept(presets -> Platform.runLater(() -> {
-            if (focusedDevice == null || !focusedDevice.id().equals(device.id()))
+            if (shuttingDown || request != presetRequest)
             {
                 return;
             }
@@ -606,9 +659,23 @@ public final class BarnWatch9000App extends Application
         ptzZoomInButton.setManaged(false);
     }
 
-    private VlcCameraTile createGridTile(CameraDevice device, int globalIndex)
+    private VlcCameraTile tileFor(CameraDevice device, boolean mainStream, Map<String, VlcCameraTile> reusable)
     {
-        VlcCameraTile tile = new VlcCameraTile(device, false, vlcRuntime);
+        VlcCameraTile existing = reusable.remove(device.id());
+        if (existing != null)
+        {
+            if (existing.mainStream() == mainStream && existing.device().withSortOrder(device.sortOrder()).equals(device))
+            {
+                return existing;
+            }
+            existing.dispose();
+        }
+        return new VlcCameraTile(device, mainStream, vlcRuntime);
+    }
+
+    private VlcCameraTile createGridTile(CameraDevice device, int globalIndex, Map<String, VlcCameraTile> reusable)
+    {
+        VlcCameraTile tile = tileFor(device, false, reusable);
         configureTileInteractions(tile, globalIndex, true, event -> {
             if (event.getClickCount() == 2)
             {
@@ -636,7 +703,7 @@ public final class BarnWatch9000App extends Application
 
     private boolean reorderDevices(int sourceIndex, int targetIndex)
     {
-        if (sourceIndex < 0 || sourceIndex >= devices.size())
+        if (sourceIndex == targetIndex || sourceIndex < 0 || sourceIndex >= devices.size())
         {
             return false;
         }
@@ -666,14 +733,7 @@ public final class BarnWatch9000App extends Application
         {
             deviceRepository.saveOrdering(normalized);
             devices.setAll(normalized);
-            if (focusedDevice == null)
-            {
-                relayoutVisiblePageWithoutReconnect();
-            }
-            else
-            {
-                refreshWall();
-            }
+            refreshWall();
             return true;
         }
         catch (SQLException ex)
@@ -710,12 +770,14 @@ public final class BarnWatch9000App extends Application
             return;
         }
         shuttingDown = true;
+        streamMonitor.stop();
         releaseTiles();
         if (vlcRuntime != null)
         {
             vlcRuntime.close();
             vlcRuntime = null;
         }
+        FoscamPtzController.awaitStops();
         if (connection != null)
         {
             try
@@ -772,29 +834,7 @@ public final class BarnWatch9000App extends Application
     public static void main(String[] args)
     {
         AppLog.installGlobalHandler();
-        if (args.length == 1 && "--smoke-test".equals(args[0]))
-        {
-            int exitCode = runSmokeTest();
-            // A jpackage launcher initializes JavaFX for an Application subclass before invoking main.
-            // Force that runtime down after the non-UI smoke path.
-            System.exit(exitCode);
-            return;
-        }
         launch(args);
-    }
-
-    private static int runSmokeTest()
-    {
-        try (Connection smokeConnection = Database.open())
-        {
-            Database.initialize(smokeConnection);
-            return 0;
-        }
-        catch (SQLException ex)
-        {
-            AppLog.error("BarnWatch9000 smoke test failed", ex);
-            return 1;
-        }
     }
 
     @Override
@@ -849,9 +889,9 @@ public final class BarnWatch9000App extends Application
 
         theaterMode = true;
 
-        releaseTiles();
         primaryStage.hide();
-        appScene = createAppScene();
+        primaryStage.setScene(null);
+        theaterStage.setOpacity(primaryStage.getOpacity());
         theaterStage.setScene(appScene);
         theaterStage.setX(bounds.getMinX());
         theaterStage.setY(bounds.getMinY());
@@ -859,13 +899,7 @@ public final class BarnWatch9000App extends Application
         theaterStage.setHeight(bounds.getHeight());
         theaterStage.show();
         theaterStage.toFront();
-        Platform.runLater(() -> {
-            refreshWall();
-            if (appScene.getRoot() != null)
-            {
-                appScene.getRoot().requestFocus();
-            }
-        });
+        appScene.getRoot().requestFocus();
     }
 
     private void exitTheaterMode()
@@ -876,13 +910,12 @@ public final class BarnWatch9000App extends Application
         }
 
         theaterMode = false;
-        releaseTiles();
         if (theaterStage != null)
         {
             theaterStage.hide();
+            theaterStage.setScene(null);
         }
 
-        appScene = createAppScene();
         primaryStage.setScene(appScene);
         primaryStage.show();
         primaryStage.setX(windowedX);
@@ -890,7 +923,7 @@ public final class BarnWatch9000App extends Application
         primaryStage.setWidth(windowedWidth);
         primaryStage.setHeight(windowedHeight);
         primaryStage.setMaximized(windowedMaximized);
-        Platform.runLater(this::refreshWall);
+        appScene.getRoot().requestFocus();
     }
 
     private Stage activeStage()
@@ -986,16 +1019,11 @@ public final class BarnWatch9000App extends Application
                 return;
             }
 
-            if (panning[0] && tile.isZoomed())
+            if (panning[0])
             {
-                if (isInside(layer, event.getX(), event.getY()))
-                {
-                    tile.panTo(event.getSceneX(), event.getSceneY());
-                    event.consume();
-                    return;
-                }
-                tile.endPan();
-                panning[0] = false;
+                tile.panTo(event.getSceneX(), event.getSceneY());
+                event.consume();
+                return;
             }
 
             if (ptzDragging[0])
@@ -1117,9 +1145,9 @@ public final class BarnWatch9000App extends Application
         {
             return;
         }
-        if (activeZoomDevice != null && !activeZoomDevice.id().equals(device.id()))
+        if (activeZoomDevice != null)
         {
-            FoscamPtzController.stopZoom(activeZoomDevice);
+            return;
         }
         activeZoomDevice = device;
         FoscamPtzController.startZoom(device, zoomIn);
@@ -1135,91 +1163,9 @@ public final class BarnWatch9000App extends Application
         }
     }
 
-    private void relayoutVisiblePageWithoutReconnect()
-    {
-        GridLayoutPreset layout = layoutSelect.getValue();
-        int startIndex = currentPage * layout.capacity();
-        java.util.Map<String, VlcCameraTile> tilesById = new java.util.HashMap<>();
-        java.util.Map<String, Integer> previousColumnSpans = new java.util.HashMap<>();
-        java.util.Map<String, Integer> previousRowSpans = new java.util.HashMap<>();
-        for (VlcCameraTile tile : activeTiles)
-        {
-            tilesById.put(tile.device().id(), tile);
-            previousColumnSpans.put(tile.device().id(), gridSpan(GridPane.getColumnSpan(tile)));
-            previousRowSpans.put(tile.device().id(), gridSpan(GridPane.getRowSpan(tile)));
-        }
-
-        List<VlcCameraTile> newVisibleTiles = new ArrayList<>();
-        wallGrid.getChildren().clear();
-        slotTargets.clear();
-        for (int slot = 0; slot < layout.placements().size(); slot++)
-        {
-            GridLayoutPreset.TilePlacement placement = layout.placements().get(slot);
-            int column = placement.column();
-            int row = placement.row();
-            int deviceIndex = startIndex + slot;
-            if (deviceIndex < devices.size())
-            {
-                CameraDevice device = devices.get(deviceIndex);
-                VlcCameraTile tile = tilesById.get(device.id());
-                if (tile != null
-                        && previousColumnSpans.getOrDefault(device.id(), 1) == placement.columnSpan()
-                        && previousRowSpans.getOrDefault(device.id(), 1) == placement.rowSpan())
-                {
-                    configureTileInteractions(tile, deviceIndex, true, event -> {
-                        if (event.getClickCount() == 2)
-                        {
-                            enterFocusMode(tile.device());
-                        }
-                    });
-                    wallGrid.add(tile, column, row, placement.columnSpan(), placement.rowSpan());
-                    GridPane.setHgrow(tile, Priority.ALWAYS);
-                    GridPane.setVgrow(tile, Priority.ALWAYS);
-                    registerSlotTarget(tile.interactionLayer(), deviceIndex);
-                    newVisibleTiles.add(tile);
-                }
-                else
-                {
-                    if (tile != null)
-                    {
-                        tile.dispose();
-                    }
-                    VlcCameraTile replacement = createGridTile(device, deviceIndex);
-                    wallGrid.add(replacement, column, row, placement.columnSpan(), placement.rowSpan());
-                    GridPane.setHgrow(replacement, Priority.ALWAYS);
-                    GridPane.setVgrow(replacement, Priority.ALWAYS);
-                    newVisibleTiles.add(replacement);
-                }
-            }
-            else
-            {
-                StackPane placeholder = createPlaceholder("Empty", deviceIndex);
-                wallGrid.add(placeholder, column, row, placement.columnSpan(), placement.rowSpan());
-                GridPane.setHgrow(placeholder, Priority.ALWAYS);
-                GridPane.setVgrow(placeholder, Priority.ALWAYS);
-            }
-        }
-        activeTiles.clear();
-        activeTiles.addAll(newVisibleTiles);
-        previousPageButton.setDisable(currentPage <= 0);
-        nextPageButton.setDisable(currentPage >= totalPages(layout) - 1);
-        pageLabel.setText("Page " + (currentPage + 1) + " / " + totalPages(layout));
-        statusLabel.setText(buildStatus(layout.toString(), false));
-    }
-
-    private static int gridSpan(Integer span)
-    {
-        return span == null ? 1 : span;
-    }
-
     private int totalPages(GridLayoutPreset layout)
     {
         return Math.max(1, (int) Math.ceil(devices.size() / (double) layout.capacity()));
-    }
-
-    private static boolean isInside(Region region, double x, double y)
-    {
-        return x >= 0 && y >= 0 && x <= region.getWidth() && y <= region.getHeight();
     }
 
     private Integer findTargetIndex(double sceneX, double sceneY)

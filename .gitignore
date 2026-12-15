@@ -1,4 +1,7 @@
 target/
+# Local camera settings, credentials and logs
+/data/
+hs_err_pid*.log
 pom.xml.tag
 pom.xml.releaseBackup
 pom.xml.versionsBackup

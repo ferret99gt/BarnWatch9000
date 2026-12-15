@@ -8,9 +8,36 @@ import org.junit.jupiter.params.provider.ValueSource;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 
 class CameraDeviceTest
 {
+    @ParameterizedTest
+    @ValueSource(strings = {"::1", "[::1]"})
+    void ipv6UsesOnePairOfBrackets(String host)
+    {
+        assertTrue(CameraDevice.validHost(host));
+        var camera = new CameraDevice("id", "Barn", host, 88, "", "", "/sub", "/main", true, false, 1);
+        assertEquals("rtsp://[::1]:88/main", camera.streamUrl(true));
+        assertEquals("http://[::1]:88/cgi-bin/CGIProxy.fcgi", camera.controlBaseUrl());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {" barn_cam ", "cam-1.local", "192.168.1.30"})
+    void allowsCameraNamesAndAddresses(String host)
+    {
+        assertTrue(CameraDevice.validHost(host));
+    }
+
+    @ParameterizedTest
+    @NullAndEmptySource
+    @ValueSource(strings = {"rtsp://camera", "user@host", "camera:88", "cam?x", "cam#x", "bad host", "/sub"})
+    void rejectsNonHostInput(String host)
+    {
+        assertFalse(CameraDevice.validHost(host));
+    }
+
     @Test
     void buildsNormalizedUrlsCredentialOptionsAndUpdatedSortOrder()
     {
