@@ -66,7 +66,7 @@ public final class DeviceEditorDialog
             {
                 event.consume();
                 Alert alert = new Alert(Alert.AlertType.ERROR);
-                alert.initOwner(owner);
+                alert.initOwner(dialog.getDialogPane().getScene().getWindow());
                 alert.setHeaderText(null);
                 alert.setTitle("Invalid Camera");
                 alert.setContentText(error);
@@ -105,6 +105,10 @@ public final class DeviceEditorDialog
         if (host == null || host.isBlank())
         {
             return "Host is required.";
+        }
+        if (!CameraDevice.validHost(host))
+        {
+            return "Enter a camera hostname or IP address without a scheme, port or path.";
         }
         if (subPath == null || subPath.isBlank())
         {

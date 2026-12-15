@@ -25,7 +25,7 @@ public final class VlcSupport
             {
                 available = discoverWithHints();
             }
-            catch (RuntimeException ex)
+            catch (RuntimeException | LinkageError ex)
             {
                 available = false;
                 status = "VLC detection failed: " + ex.getMessage();
@@ -75,6 +75,16 @@ public final class VlcSupport
 
     private static Path findInstalledVlc()
     {
+        String override = System.getenv("BARNWATCH9000_VLC_DIR");
+        if (override != null && !override.isBlank())
+        {
+            Path directory = Path.of(override).toAbsolutePath().normalize();
+            if (!Files.isRegularFile(directory.resolve("libvlc.dll")))
+            {
+                throw new IllegalArgumentException("Missing libvlc.dll in BARNWATCH9000_VLC_DIR");
+            }
+            return directory;
+        }
         List<Path> candidates = new ArrayList<>();
         String programFiles = System.getenv("ProgramFiles");
         String programFilesX86 = System.getenv("ProgramFiles(x86)");

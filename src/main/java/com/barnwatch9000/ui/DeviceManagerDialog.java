@@ -32,6 +32,7 @@ public final class DeviceManagerDialog
 
     public static void show(Window owner, CameraDeviceRepository repository, Runnable onChanged) throws SQLException
     {
+        Stage stage = new Stage();
         ObservableList<CameraDevice> items = FXCollections.observableArrayList(repository.listAll());
 
         ListView<CameraDevice> listView = new ListView<>(items);
@@ -56,7 +57,7 @@ public final class DeviceManagerDialog
         addButton.setOnAction(event -> {
             try
             {
-                Optional<CameraDevice> created = DeviceEditorDialog.show(owner, null, repository.nextSortOrder());
+                Optional<CameraDevice> created = DeviceEditorDialog.show(stage, null, repository.nextSortOrder());
                 if (created.isPresent())
                 {
                     repository.save(created.get());
@@ -66,7 +67,7 @@ public final class DeviceManagerDialog
             }
             catch (SQLException ex)
             {
-                showSqlError(owner, ex);
+                showSqlError(stage, ex);
             }
         });
 
@@ -80,7 +81,7 @@ public final class DeviceManagerDialog
             }
             try
             {
-                Optional<CameraDevice> updated = DeviceEditorDialog.show(owner, selected, repository.nextSortOrder());
+                Optional<CameraDevice> updated = DeviceEditorDialog.show(stage, selected, selected.sortOrder());
                 if (updated.isPresent())
                 {
                     repository.save(updated.get());
@@ -90,7 +91,7 @@ public final class DeviceManagerDialog
             }
             catch (SQLException ex)
             {
-                showSqlError(owner, ex);
+                showSqlError(stage, ex);
             }
         });
 
@@ -104,7 +105,7 @@ public final class DeviceManagerDialog
             }
 
             Alert confirm = new Alert(Alert.AlertType.CONFIRMATION, "Delete " + selected.name() + "?", ButtonType.YES, ButtonType.CANCEL);
-            confirm.initOwner(owner);
+            confirm.initOwner(stage);
             confirm.setHeaderText(null);
             if (confirm.showAndWait().orElse(ButtonType.CANCEL) != ButtonType.YES)
             {
@@ -119,7 +120,7 @@ public final class DeviceManagerDialog
             }
             catch (SQLException ex)
             {
-                showSqlError(owner, ex);
+                showSqlError(stage, ex);
             }
         });
 
@@ -135,7 +136,6 @@ public final class DeviceManagerDialog
         BorderPane root = new BorderPane(content);
         root.setPrefSize(520, 420);
 
-        Stage stage = new Stage();
         stage.initOwner(owner);
         stage.initModality(Modality.WINDOW_MODAL);
         stage.setTitle("Devices");

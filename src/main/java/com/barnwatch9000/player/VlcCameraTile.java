@@ -16,12 +16,10 @@ import javafx.scene.layout.Region;
 import javafx.scene.layout.StackPane;
 import javafx.scene.paint.Color;
 import javafx.scene.shape.Rectangle;
+import uk.co.caprica.vlcj.player.base.MediaPlayer;
+import uk.co.caprica.vlcj.player.base.MediaPlayerEventAdapter;
 import uk.co.caprica.vlcj.player.embedded.EmbeddedMediaPlayer;
-import uk.co.caprica.vlcj.player.embedded.videosurface.CallbackVideoSurface;
 import uk.co.caprica.vlcj.player.embedded.videosurface.callback.BufferFormat;
-import uk.co.caprica.vlcj.player.embedded.videosurface.callback.BufferFormatCallback;
-import uk.co.caprica.vlcj.player.embedded.videosurface.callback.RenderCallback;
-import uk.co.caprica.vlcj.player.embedded.videosurface.callback.format.RV32BufferFormat;
 
 import java.nio.ByteBuffer;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -33,12 +31,14 @@ public final class VlcCameraTile extends StackPane
     private final VlcRuntime vlcRuntime;
     private final Region inputLayer = new Region();
     private final ImageView imageView = new ImageView();
-    private final Object frameLock = new Object();
+    private final Label status = new Label();
     private final AtomicBoolean disposed = new AtomicBoolean();
-    private final AtomicBoolean frameUpdateScheduled = new AtomicBoolean();
+    private final String mediaUrl;
     private EmbeddedMediaPlayer mediaPlayer;
-    private CallbackVideoSurface videoSurface;
-    private FrameState frameState;
+    private volatile VideoFrames frames;
+    private PixelBuffer<ByteBuffer> pixels;
+    private long lastFrameTime;
+    private boolean stalled;
     private double zoomFactor = 1.0;
     private double translateX;
     private double translateY;
@@ -49,6 +49,12 @@ public final class VlcCameraTile extends StackPane
 
     public VlcCameraTile(CameraDevice device, boolean mainStream, VlcRuntime vlcRuntime)
     {
+        this(device, mainStream, vlcRuntime, device.streamUrl(mainStream));
+    }
+
+    VlcCameraTile(CameraDevice device, boolean mainStream, VlcRuntime vlcRuntime, String mediaUrl)
+    {
+        this.mediaUrl = mediaUrl;
         this.device = device;
         this.mainStream = mainStream;
         this.vlcRuntime = vlcRuntime;
@@ -103,20 +109,28 @@ public final class VlcCameraTile extends StackPane
             event.consume();
         });
 
-        getChildren().addAll(imageView, overlayLayer, inputLayer);
+        status.setStyle("-fx-text-fill: white; -fx-background-color: #000b; -fx-padding: 6px;");
+        status.setMouseTransparent(true);
+        status.setText(vlcRuntime == null ? "VLC unavailable" : "Connecting…");
+        getChildren().addAll(imageView, overlayLayer, status, inputLayer);
 
-        if (vlcRuntime != null)
+        if (!CameraDevice.validHost(device.host()))
         {
-            initializePlayerAsync();
+            status.setText("Invalid host · Edit this camera in Devices");
         }
-        else
+        else if (vlcRuntime != null)
         {
-            Label unavailableLabel = new Label("VLC not found");
-            unavailableLabel.setTextFill(Color.WHITE);
-            unavailableLabel.setStyle("-fx-font-size: 18px; -fx-font-weight: bold;");
-            unavailableLabel.setMouseTransparent(true);
-            getChildren().add(unavailableLabel);
-            StackPane.setAlignment(unavailableLabel, Pos.CENTER);
+            connect();
+        }
+    }
+
+    public void checkForStall(long now)
+    {
+        if (lastFrameTime != 0 && now - lastFrameTime > 5_000_000_000L && !stalled)
+        {
+            stalled = true;
+            status.setText("No new frames · Right-click to reconnect");
+            status.setVisible(true);
         }
     }
 
@@ -142,12 +156,7 @@ public final class VlcCameraTile extends StackPane
             return;
         }
 
-        imageView.setImage(null);
-        synchronized (frameLock)
-        {
-            frameState = null;
-        }
-
+        clearVideo();
         if (vlcRuntime != null)
         {
             vlcRuntime.execute("release player for " + device.name(), this::releasePlayer);
@@ -191,62 +200,85 @@ public final class VlcCameraTile extends StackPane
 
     public void reconnect()
     {
-        if (disposed.get() || vlcRuntime == null)
+        if (disposed.get() || vlcRuntime == null || !CameraDevice.validHost(device.host()))
         {
             return;
         }
 
-        vlcRuntime.execute("reconnect " + device.name(), () -> {
-            if (disposed.get() || mediaPlayer == null)
-            {
-                return;
-            }
-
-            try
-            {
-                mediaPlayer.controls().stop();
-            }
-            catch (RuntimeException ex)
-            {
-                AppLog.error("Failed to stop VLC player during reconnect for " + device.name(), ex);
-            }
-            mediaPlayer.media().play(device.streamUrl(mainStream), device.vlcOptions());
-        });
+        clearVideo();
+        status.setText("Reconnecting…");
+        status.setVisible(true);
+        connect();
     }
 
-    private void initializePlayerAsync()
+    private void clearVideo()
     {
-        vlcRuntime.execute("initialize player for " + device.name(), () -> {
-            if (disposed.get())
+        if (frames != null)
+        {
+            frames.close();
+            frames = null;
+        }
+        imageView.setImage(null);
+        pixels = null;
+        lastFrameTime = 0;
+        stalled = false;
+    }
+
+    private void connect()
+    {
+        VideoFrames session = new VideoFrames(() -> Platform.runLater(this::publishLatestFrame));
+        frames = session;
+        lastFrameTime = System.nanoTime();
+        vlcRuntime.execute("connect " + device.name(), () -> {
+            if (frames != session)
             {
                 return;
             }
-
-            EmbeddedMediaPlayer newPlayer = vlcRuntime.newMediaPlayer();
-            boolean retained = false;
             try
             {
-                CallbackVideoSurface newSurface = vlcRuntime.newVideoSurface(
-                        new TileBufferFormatCallback(),
-                        new TileRenderCallback());
-                newPlayer.videoSurface().set(newSurface);
-
-                if (disposed.get())
+                releasePlayer();
+                if (frames != session)
                 {
                     return;
                 }
-
-                mediaPlayer = newPlayer;
-                videoSurface = newSurface;
-                retained = true;
-                newPlayer.media().play(device.streamUrl(mainStream), device.vlcOptions());
-            }
-            finally
-            {
-                if (!retained)
+                mediaPlayer = vlcRuntime.newMediaPlayer();
+                mediaPlayer.videoSurface().set(vlcRuntime.newVideoSurface(session, session));
+                mediaPlayer.events().addMediaPlayerEventListener(new MediaPlayerEventAdapter()
                 {
-                    newPlayer.release();
+                    @Override
+                    public void error(MediaPlayer player)
+                    {
+                        disconnected(session);
+                    }
+
+                    @Override
+                    public void finished(MediaPlayer player)
+                    {
+                        disconnected(session);
+                    }
+                });
+                if (frames == session && !mediaPlayer.media().play(mediaUrl, device.vlcOptions()))
+                {
+                    disconnected(session);
                 }
+            }
+            catch (RuntimeException | LinkageError ex)
+            {
+                disconnected(session);
+                AppLog.error("Failed to start playback for " + device.name(), ex);
+            }
+        });
+    }
+
+    private void disconnected(VideoFrames session)
+    {
+        Platform.runLater(() -> {
+            if (frames == session)
+            {
+                clearVideo();
+                status.setText("Disconnected · Right-click to reconnect");
+                status.setVisible(true);
+                vlcRuntime.execute("release disconnected player", this::releasePlayer);
             }
         });
     }
@@ -255,7 +287,6 @@ public final class VlcCameraTile extends StackPane
     {
         EmbeddedMediaPlayer playerToRelease = mediaPlayer;
         mediaPlayer = null;
-        videoSurface = null;
         if (playerToRelease == null)
         {
             return;
@@ -275,76 +306,35 @@ public final class VlcCameraTile extends StackPane
         }
     }
 
-    private void scheduleFrameUpdate()
+    private void publishLatestFrame()
     {
-        if (disposed.get() || !frameUpdateScheduled.compareAndSet(false, true))
+        VideoFrames session = frames;
+        if (session == null)
         {
             return;
         }
-
-        Platform.runLater(this::publishLatestFrame);
-    }
-
-    private void publishLatestFrame()
-    {
-        try
+        BufferFormat format = session.beginUpdate();
+        if (format == null)
         {
-            FrameState state;
-            synchronized (frameLock)
-            {
-                state = frameState;
-            }
-
-            if (!disposed.get() && state != null)
-            {
-                state.pixelBuffer.updateBuffer(pixelBuffer -> {
-                    synchronized (frameLock)
-                    {
-                        if (disposed.get() || frameState != state)
-                        {
-                            return null;
-                        }
-
-                        state.displayBuffer.clear();
-                        ByteBuffer newestFrame = state.latestFrame.duplicate();
-                        newestFrame.rewind();
-                        state.displayBuffer.put(newestFrame);
-                        state.displayBuffer.rewind();
-                        state.displayedSequence = state.latestSequence;
-                        return null;
-                    }
-                });
-            }
+            return;
         }
-        catch (RuntimeException ex)
+        int width = format.getWidth();
+        int height = format.getHeight();
+        if (pixels == null || pixels.getWidth() != width || pixels.getHeight() != height)
         {
-            AppLog.error("Failed to update video frame for " + device.name(), ex);
-            synchronized (frameLock)
+            ByteBuffer buffer = ByteBuffer.allocateDirect(Math.multiplyExact(Math.multiplyExact(width, height), 4));
+            pixels = new PixelBuffer<>(width, height, buffer, PixelFormat.getByteBgraPreInstance());
+            imageView.setImage(new WritableImage(pixels));
+        }
+        pixels.updateBuffer(target -> {
+            if (session.copyTo(format, target.getBuffer()))
             {
-                if (frameState != null)
-                {
-                    frameState.displayedSequence = frameState.latestSequence;
-                }
+                lastFrameTime = System.nanoTime();
+                stalled = false;
+                status.setVisible(false);
             }
-        }
-        finally
-        {
-            frameUpdateScheduled.set(false);
-            if (hasUnpublishedFrame())
-            {
-                scheduleFrameUpdate();
-            }
-        }
-    }
-
-    private boolean hasUnpublishedFrame()
-    {
-        synchronized (frameLock)
-        {
-            return !disposed.get()
-                    && frameState != null
-                    && frameState.latestSequence != frameState.displayedSequence;
-        }
+            return null;
+        });
     }
 
     private void applyZoomState()
@@ -373,117 +363,5 @@ public final class VlcCameraTile extends StackPane
     private double maxPanY()
     {
         return Math.max(0, (getHeight() * (zoomFactor - 1.0)) / 2.0);
-    }
-
-    private final class TileBufferFormatCallback implements BufferFormatCallback
-    {
-        @Override
-        public BufferFormat getBufferFormat(int sourceWidth, int sourceHeight)
-        {
-            int frameSize = Math.multiplyExact(Math.multiplyExact(sourceWidth, sourceHeight), 4);
-            FrameState newState = new FrameState(sourceWidth, sourceHeight, frameSize);
-            synchronized (frameLock)
-            {
-                if (disposed.get())
-                {
-                    return new RV32BufferFormat(sourceWidth, sourceHeight);
-                }
-                frameState = newState;
-            }
-
-            Platform.runLater(() -> {
-                synchronized (frameLock)
-                {
-                    if (!disposed.get() && frameState == newState)
-                    {
-                        imageView.setImage(newState.image);
-                    }
-                }
-            });
-            return new RV32BufferFormat(sourceWidth, sourceHeight);
-        }
-
-        @Override
-        public void newFormatSize(int bufferWidth, int bufferHeight, int displayWidth, int displayHeight)
-        {
-            // The frame state is replaced by getBufferFormat immediately before VLCJ reports these dimensions.
-        }
-
-        @Override
-        public void allocatedBuffers(ByteBuffer[] buffers)
-        {
-            // LibVLC owns these buffers; the render callback copies only the newest frame into staging memory.
-        }
-    }
-
-    private final class TileRenderCallback implements RenderCallback
-    {
-        @Override
-        public void lock(uk.co.caprica.vlcj.player.base.MediaPlayer mediaPlayer)
-        {
-            // VLCJ owns and locks the native buffers; display copies a frame while that lock is held.
-        }
-
-        @Override
-        public void display(
-                uk.co.caprica.vlcj.player.base.MediaPlayer mediaPlayer,
-                ByteBuffer[] nativeBuffers,
-                BufferFormat bufferFormat,
-                int displayWidth,
-                int displayHeight)
-        {
-            if (disposed.get() || nativeBuffers == null || nativeBuffers.length == 0)
-            {
-                return;
-            }
-
-            synchronized (frameLock)
-            {
-                FrameState state = frameState;
-                if (state == null)
-                {
-                    return;
-                }
-
-                ByteBuffer source = nativeBuffers[0].duplicate();
-                source.clear();
-                if (source.remaining() < state.frameSize)
-                {
-                    return;
-                }
-                source.limit(state.frameSize);
-                state.latestFrame.clear();
-                state.latestFrame.put(source);
-                state.latestFrame.rewind();
-                state.latestSequence++;
-            }
-            scheduleFrameUpdate();
-        }
-
-        @Override
-        public void unlock(uk.co.caprica.vlcj.player.base.MediaPlayer mediaPlayer)
-        {
-            // No application lock is retained after display returns.
-        }
-    }
-
-    private static final class FrameState
-    {
-        private final int frameSize;
-        private final ByteBuffer latestFrame;
-        private final ByteBuffer displayBuffer;
-        private final PixelBuffer<ByteBuffer> pixelBuffer;
-        private final WritableImage image;
-        private long latestSequence;
-        private long displayedSequence;
-
-        private FrameState(int width, int height, int frameSize)
-        {
-            this.frameSize = frameSize;
-            latestFrame = ByteBuffer.allocateDirect(frameSize);
-            displayBuffer = ByteBuffer.allocateDirect(frameSize);
-            pixelBuffer = new PixelBuffer<>(width, height, displayBuffer, PixelFormat.getByteBgraPreInstance());
-            image = new WritableImage(pixelBuffer);
-        }
     }
 }

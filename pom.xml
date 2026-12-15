@@ -5,25 +5,26 @@
 
   <groupId>com.barnwatch9000</groupId>
   <artifactId>BarnWatch9000</artifactId>
-  <version>0.2.0</version>
+  <version>0.3.0</version>
   <name>BarnWatch9000</name>
 
   <properties>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     <maven.compiler.release>25</maven.compiler.release>
 
-    <javafx.version>25.0.4</javafx.version>
+    <javafx.version>26.0.2</javafx.version>
     <javafx.platform>win</javafx.platform>
     <javafx.maven.plugin.version>0.0.8</javafx.maven.plugin.version>
 
-    <junit.jupiter.version>6.1.2</junit.jupiter.version>
+    <jacoco.version>0.8.16</jacoco.version>
+    <junit.jupiter.version>6.1.3</junit.jupiter.version>
     <slf4j.version>2.0.18</slf4j.version>
-    <sqlite.jdbc.version>3.53.2.1</sqlite.jdbc.version>
+    <sqlite.jdbc.version>3.53.4.0</sqlite.jdbc.version>
     <vlcj.version>4.12.1</vlcj.version>
     <jpackage.plugin.version>1.8.0</jpackage.plugin.version>
     <maven.antrun.plugin.version>3.2.0</maven.antrun.plugin.version>
     <maven.clean.plugin.version>3.5.0</maven.clean.plugin.version>
-    <maven.compiler.plugin.version>3.15.0</maven.compiler.plugin.version>
+    <maven.compiler.plugin.version>3.16.0</maven.compiler.plugin.version>
     <maven.dependency.plugin.version>3.11.0</maven.dependency.plugin.version>
     <maven.deploy.plugin.version>3.1.4</maven.deploy.plugin.version>
     <maven.enforcer.plugin.version>3.6.3</maven.enforcer.plugin.version>
@@ -31,7 +32,7 @@
     <maven.jar.plugin.version>3.5.1</maven.jar.plugin.version>
     <maven.resources.plugin.version>3.5.0</maven.resources.plugin.version>
     <maven.site.plugin.version>3.22.0</maven.site.plugin.version>
-    <maven.surefire.plugin.version>3.5.6</maven.surefire.plugin.version>
+    <maven.surefire.plugin.version>3.6.0</maven.surefire.plugin.version>
 
     <app.name>BarnWatch9000</app.name>
     <app.vendor>com.barnwatch9000</app.vendor>
@@ -110,6 +111,38 @@
         <configuration>
           <release>${maven.compiler.release}</release>
         </configuration>
+        <executions>
+          <execution>
+            <id>default-testCompile</id>
+            <configuration>
+              <compilerArgs>
+                <arg>--add-modules</arg><arg>jdk.httpserver</arg>
+                <arg>--add-reads</arg><arg>${app.module}=jdk.httpserver</arg>
+              </compilerArgs>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+
+      <plugin>
+        <groupId>org.jacoco</groupId>
+        <artifactId>jacoco-maven-plugin</artifactId>
+        <version>${jacoco.version}</version>
+        <executions>
+          <execution>
+            <id>instrument-tests</id>
+            <goals><goal>prepare-agent</goal></goals>
+            <configuration>
+              <append>true</append>
+              <includes><include>com.barnwatch9000.*</include></includes>
+            </configuration>
+          </execution>
+          <execution>
+            <id>report-coverage</id>
+            <phase>verify</phase>
+            <goals><goal>report</goal></goals>
+          </execution>
+        </executions>
       </plugin>
 
       <plugin>
@@ -117,7 +150,13 @@
         <artifactId>maven-surefire-plugin</artifactId>
         <version>${maven.surefire.plugin.version}</version>
         <configuration>
-          <argLine>--enable-native-access=org.xerial.sqlitejdbc,javafx.graphics,com.sun.jna</argLine>
+          <argLine>@{argLine} --add-modules jdk.httpserver --add-reads ${app.module}=jdk.httpserver --enable-native-access=org.xerial.sqlitejdbc,javafx.graphics,com.sun.jna</argLine>
+          <environmentVariables>
+            <BARNWATCH9000_DATA_DIR>${project.build.directory}/test-data</BARNWATCH9000_DATA_DIR>
+          </environmentVariables>
+          <systemPropertyVariables>
+            <app.version>${project.version}</app.version>
+          </systemPropertyVariables>
           <failIfNoTests>true</failIfNoTests>
         </configuration>
       </plugin>
@@ -214,6 +253,34 @@
   </build>
 
   <profiles>
+    <profile>
+      <id>playback</id>
+      <build>
+        <plugins>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-failsafe-plugin</artifactId>
+            <version>${maven.surefire.plugin.version}</version>
+            <configuration>
+              <argLine>@{argLine} --enable-native-access=org.xerial.sqlitejdbc,javafx.graphics,com.sun.jna</argLine>
+              <failIfNoTests>true</failIfNoTests>
+              <environmentVariables>
+                <BARNWATCH9000_DATA_DIR>${project.build.directory}/integration-data</BARNWATCH9000_DATA_DIR>
+              </environmentVariables>
+              <forkedProcessTimeoutInSeconds>90</forkedProcessTimeoutInSeconds>
+            </configuration>
+            <executions>
+              <execution>
+                <goals>
+                  <goal>integration-test</goal>
+                  <goal>verify</goal>
+                </goals>
+              </execution>
+            </executions>
+          </plugin>
+        </plugins>
+      </build>
+    </profile>
     <profile>
       <id>release</id>
       <build>

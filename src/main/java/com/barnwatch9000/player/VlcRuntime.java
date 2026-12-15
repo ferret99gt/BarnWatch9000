@@ -23,8 +23,6 @@ public final class VlcRuntime implements AutoCloseable
             "--rtsp-tcp",
             "--network-caching=1000",
             "--no-audio",
-            "--no-drop-late-frames",
-            "--no-skip-frames",
             "--rtsp-frame-buffer-size=5000000",
             "--clock-jitter=0",
             "--clock-synchro=0",
@@ -91,6 +89,11 @@ public final class VlcRuntime implements AutoCloseable
         }
     }
 
+    public String version()
+    {
+        return mediaPlayerFactory.application().version();
+    }
+
     EmbeddedMediaPlayer newMediaPlayer()
     {
         return mediaPlayerFactory.mediaPlayers().newEmbeddedMediaPlayer();
@@ -98,7 +101,7 @@ public final class VlcRuntime implements AutoCloseable
 
     CallbackVideoSurface newVideoSurface(BufferFormatCallback bufferFormatCallback, RenderCallback renderCallback)
     {
-        return mediaPlayerFactory.videoSurfaces().newVideoSurface(bufferFormatCallback, renderCallback, true);
+        return mediaPlayerFactory.videoSurfaces().newVideoSurface(bufferFormatCallback, renderCallback, false);
     }
 
     @Override

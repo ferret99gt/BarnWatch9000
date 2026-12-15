@@ -1,5 +1,7 @@
 [CmdletBinding()]
-param()
+param(
+    [string]$VlcVersion = '3.0.24'
+)
 
 $ErrorActionPreference = 'Stop'
 $repositoryRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
@@ -18,7 +20,7 @@ function Invoke-Maven
 
 $bomFiles = @()
 $trackedFileHashes = @{}
-$trackedFiles = @(& git ls-files)
+$trackedFiles = @(& git ls-files --cached --others --exclude-standard)
 if ($LASTEXITCODE -ne 0)
 {
     throw 'Unable to list tracked files.'
@@ -45,10 +47,22 @@ if ($bomFiles.Count -gt 0)
     throw "UTF-8 BOMs are not allowed:`n$($bomFiles -join [Environment]::NewLine)"
 }
 
-Invoke-Maven @('clean', 'verify')
-Invoke-Maven @('-Prelease', 'package')
-Invoke-Maven @('clean')
-Invoke-Maven @('-Prelease', 'package')
+# Keep both sets of reports from the clean release build.
+Invoke-Maven @('clean', '-Prelease,playback', "-Dvlc.version=$VlcVersion", 'verify')
+foreach ($suite in @('surefire', 'failsafe'))
+{
+    $reports = @(Get-ChildItem -LiteralPath "target\$suite-reports" -Filter 'TEST-*.xml')
+    if ($reports.Count -eq 0) { throw "Missing $suite results." }
+    foreach ($report in $reports)
+    {
+        [xml]$result = Get-Content -LiteralPath $report.FullName -Raw
+        $summary = $result.testsuite
+        if ([int]$summary.tests -lt 1 -or [int]$summary.errors -or [int]$summary.failures -or [int]$summary.skipped)
+        {
+            throw "Incomplete or unsuccessful test suite: $($report.Name)"
+        }
+    }
+}
 
 $appImage = Join-Path $repositoryRoot 'target\dist\BarnWatch9000'
 $launcher = Join-Path $appImage 'BarnWatch9000.exe'
@@ -61,9 +75,9 @@ if (-not (Test-Path -LiteralPath $launcher -PathType Leaf) -or
 }
 
 $runtimeVersion = (& $runtimeJava --version 2>&1) -join [Environment]::NewLine
-if ($LASTEXITCODE -ne 0 -or $runtimeVersion -notmatch '\b25\.0\.4\b')
+if ($LASTEXITCODE -ne 0 -or $runtimeVersion -notmatch '^openjdk 25\.0\.(\d+)\b' -or [int]$Matches[1] -lt 4)
 {
-    throw "Packaged runtime is not OpenJDK 25.0.4:`n$runtimeVersion"
+    throw "Expected OpenJDK 25.0.4 or a later Java 25 patch:`n$runtimeVersion"
 }
 
 [xml]$pom = Get-Content -LiteralPath (Join-Path $repositoryRoot 'pom.xml') -Raw
@@ -110,43 +124,6 @@ finally
     $jarArchive.Dispose()
 }
 
-$smokeDirectory = [System.IO.Path]::GetFullPath((
-        Join-Path $repositoryRoot "target\smoke-$([guid]::NewGuid().ToString('N'))"))
-$targetRoot = [System.IO.Path]::GetFullPath((Join-Path $repositoryRoot 'target'))
-if (-not $smokeDirectory.StartsWith($targetRoot + [System.IO.Path]::DirectorySeparatorChar,
-        [System.StringComparison]::OrdinalIgnoreCase))
-{
-    throw "Refusing to use a smoke-test directory outside target: $smokeDirectory"
-}
-
-$previousDataDirectory = [Environment]::GetEnvironmentVariable('BARNWATCH9000_DATA_DIR', 'Process')
-try
-{
-    [Environment]::SetEnvironmentVariable('BARNWATCH9000_DATA_DIR', $smokeDirectory, 'Process')
-    $smokeProcess = Start-Process `
-        -FilePath $launcher `
-        -ArgumentList '--smoke-test' `
-        -PassThru `
-        -Wait `
-        -WindowStyle Hidden
-    if ($smokeProcess.ExitCode -ne 0)
-    {
-        throw "Packaged launcher smoke test exited with code $($smokeProcess.ExitCode)."
-    }
-    if (-not (Test-Path -LiteralPath (Join-Path $smokeDirectory 'barnwatch9000.db') -PathType Leaf))
-    {
-        throw 'Packaged launcher smoke test did not create its isolated database.'
-    }
-}
-finally
-{
-    [Environment]::SetEnvironmentVariable('BARNWATCH9000_DATA_DIR', $previousDataDirectory, 'Process')
-    if (Test-Path -LiteralPath $smokeDirectory)
-    {
-        Remove-Item -LiteralPath $smokeDirectory -Recurse -Force
-    }
-}
-
 & (Join-Path $PSScriptRoot 'package-release.ps1') -SkipBuild
 if ($LASTEXITCODE -ne 0)
 {
@@ -159,6 +136,12 @@ if (-not (Test-Path -LiteralPath $archivePath -PathType Leaf) -or
     -not (Test-Path -LiteralPath $checksumPath -PathType Leaf))
 {
     throw 'The release ZIP or its SHA-256 checksum is missing.'
+}
+
+$hash = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+if ((Get-Content -LiteralPath $checksumPath -Raw).TrimEnd() -cne "$hash *$([IO.Path]::GetFileName($archivePath))")
+{
+    throw 'Release SHA-256 or archive filename mismatch.'
 }
 
 $archive = [System.IO.Compression.ZipFile]::OpenRead($archivePath)
@@ -189,7 +172,59 @@ finally
     $archive.Dispose()
 }
 
-$trackedFilesAfter = @(& git ls-files)
+$smokeDirectory = [System.IO.Path]::GetFullPath((
+        Join-Path $repositoryRoot "target\smoke-$([guid]::NewGuid().ToString('N'))"))
+$targetRoot = [System.IO.Path]::GetFullPath((Join-Path $repositoryRoot 'target'))
+if (-not $smokeDirectory.StartsWith($targetRoot + [System.IO.Path]::DirectorySeparatorChar,
+        [System.StringComparison]::OrdinalIgnoreCase))
+{
+    throw "Refusing to use a smoke-test directory outside target: $smokeDirectory"
+}
+
+$previousDataDirectory = [Environment]::GetEnvironmentVariable('BARNWATCH9000_DATA_DIR', 'Process')
+try
+{
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($archivePath, $smokeDirectory)
+    $extracted = Join-Path $smokeDirectory 'BarnWatch9000'
+    $dataDirectory = Join-Path $smokeDirectory 'test data'
+    [Environment]::SetEnvironmentVariable('BARNWATCH9000_DATA_DIR', $dataDirectory, 'Process')
+    $smokeProcess = Start-Process `
+        -FilePath (Join-Path $extracted 'BarnWatch9000.exe') `
+        -ArgumentList '--smoke-test' `
+        -PassThru `
+        -WorkingDirectory $extracted `
+        -WindowStyle Hidden
+    if (-not $smokeProcess.WaitForExit(30000))
+    {
+        $smokeProcess.Kill()
+        $smokeProcess.WaitForExit()
+        throw 'Packaged launcher did not exit in 30 seconds.'
+    }
+    if ($smokeProcess.ExitCode -ne 0)
+    {
+        throw "Packaged launcher smoke test exited with code $($smokeProcess.ExitCode)."
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $dataDirectory 'barnwatch9000.db') -PathType Leaf))
+    {
+        throw 'Packaged launcher smoke test did not create its isolated database.'
+    }
+    $receipt = Get-Content -LiteralPath (Join-Path $dataDirectory 'smoke.txt') -Raw
+    if ($receipt -notmatch "^$escapedVersion $([regex]::Escape($VlcVersion))(?:\s|$)")
+    {
+        throw "Unexpected application or VLC version: $receipt"
+    }
+    Write-Host "Extracted Windows launcher verified: $receipt"
+}
+finally
+{
+    [Environment]::SetEnvironmentVariable('BARNWATCH9000_DATA_DIR', $previousDataDirectory, 'Process')
+    if (Test-Path -LiteralPath $smokeDirectory)
+    {
+        Remove-Item -LiteralPath $smokeDirectory -Recurse -Force
+    }
+}
+
+$trackedFilesAfter = @(& git ls-files --cached --others --exclude-standard)
 if ($LASTEXITCODE -ne 0 -or
     (Compare-Object -ReferenceObject @($trackedFiles) -DifferenceObject $trackedFilesAfter))
 {
